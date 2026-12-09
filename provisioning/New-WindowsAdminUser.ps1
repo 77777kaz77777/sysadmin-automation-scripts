@@ -1,159 +1,188 @@
 # Interactively provisions a local Windows administrative account and decommissions default/temporary profiles safely.
+<#
+.SYNOPSIS
+    Creates a local administrator account, then optionally disables the account
+    you are signed in with and removes a default/temporary account.
 
-function Create-User {
-    param (
-        [string]$Username,
-        [securestring]$Password
-    )
+.DESCRIPTION
+    Nothing is disabled or removed until the new account exists and is confirmed
+    to be in the local Administrators group, and every destructive step asks first
+    (unless -Force). Supports -WhatIf to preview.
 
-    # Convert secure string to plain text for user creation
-    $PasswordPlain = [Runtime.InteropServices.Marshal]::PtrToStringAuto([Runtime.InteropServices.Marshal]::SecureStringToBSTR($Password))
+    Profiles are removed through Win32_UserProfile, which deletes both the folder
+    and the registry entry, so Windows doesn't end up with a broken "TEMP" profile.
 
-    # Check if the username is already taken
-    if (Get-LocalUser -Name $Username -ErrorAction SilentlyContinue) {
-        Write-Host "Username already taken. Please choose a different username."
+.PARAMETER Username
+    New account name. Prompted for if omitted.
+
+.PARAMETER DefaultUsername
+    Default/temporary account to remove (e.g. "user"). Skipped if omitted.
+
+.PARAMETER DisableCurrentUser
+    Disable the account running this script. It stays signed in until you sign out.
+
+.PARAMETER NoRestart
+    Don't offer to restart at the end.
+
+.PARAMETER Force
+    Don't ask for confirmation.
+
+.EXAMPLE
+    .\New-WindowsAdminUser.ps1 -Username kaz -DefaultUsername user -DisableCurrentUser -WhatIf
+#>
+#Requires -RunAsAdministrator
+[CmdletBinding(SupportsShouldProcess, ConfirmImpact = 'High')]
+param (
+    [string]$Username,
+    [string]$DefaultUsername,
+    [switch]$DisableCurrentUser,
+    [switch]$NoRestart,
+    [switch]$Force
+)
+
+Set-StrictMode -Version Latest
+$ErrorActionPreference = 'Stop'
+
+# Built-in Administrators group by SID, so it works on non-English Windows too
+$AdminsSid = 'S-1-5-32-544'
+
+function ConvertFrom-SecureStringPlain {
+    param ([Parameter(Mandatory)][securestring]$Secure)
+    $bstr = [Runtime.InteropServices.Marshal]::SecureStringToBSTR($Secure)
+    try { [Runtime.InteropServices.Marshal]::PtrToStringBSTR($bstr) }
+    finally { [Runtime.InteropServices.Marshal]::ZeroFreeBSTR($bstr) }
+}
+
+function Test-PasswordStrength {
+    param ([Parameter(Mandatory)][securestring]$Password)
+
+    $plain = ConvertFrom-SecureStringPlain $Password
+    $problems = @()
+    if ($plain.Length -lt 8) { $problems += 'at least 8 characters' }
+    if ($plain -cnotmatch '[A-Z]') { $problems += 'an uppercase letter' }
+    if ($plain -cnotmatch '[a-z]') { $problems += 'a lowercase letter' }
+    if ($plain -notmatch '[0-9]') { $problems += 'a number' }
+    if ($plain -notmatch '[^a-zA-Z0-9]') { $problems += 'a special character' }
+    $plain = $null
+
+    if ($problems) {
+        Write-Warning "Password needs: $($problems -join ', ')."
         return $false
     }
-
-    try {
-        # Create the new user
-        New-LocalUser -Name $Username -Password (ConvertTo-SecureString -String $PasswordPlain -AsPlainText -Force) -PasswordNeverExpires -UserMayNotChangePassword
-        Write-Host "User $Username created successfully."
-    }
-    catch {
-        Write-Host "Failed to create user. Error: $($_.Exception.Message)"
-        return $false
-    }
-
-    try {
-        # Add the user to the Administrators group
-        Add-LocalGroupMember -Group "Administrators" -Member $Username
-        Write-Host "User $Username added to Administrators group."
-    }
-    catch {
-        Write-Host "Failed to add user to Administrators group. Error: $($_.Exception.Message)"
-        return $false
-    }
-
     return $true
 }
 
-# Function to disable the current user
-function Disable-CurrentUser {
+function Read-NewPassword {
+    while ($true) {
+        $first = Read-Host 'Password' -AsSecureString
+        if (-not (Test-PasswordStrength -Password $first)) { continue }
+        $second = Read-Host 'Repeat password' -AsSecureString
+        if ((ConvertFrom-SecureStringPlain $first) -ceq (ConvertFrom-SecureStringPlain $second)) {
+            return $first
+        }
+        Write-Warning "Passwords don't match, try again."
+    }
+}
+
+function Test-IsLocalAdmin {
+    param ([Parameter(Mandatory)][string]$Name)
+    $members = Get-LocalGroupMember -SID $AdminsSid -ErrorAction SilentlyContinue
+    return [bool]($members | Where-Object { ($_.Name -split '\\')[-1] -eq $Name })
+}
+
+function New-LocalAdmin {
+    [CmdletBinding(SupportsShouldProcess, ConfirmImpact = 'High')]
     param (
-        [string]$CurrentUsername
+        [Parameter(Mandatory)][string]$Name,
+        [Parameter(Mandatory)][securestring]$Password
     )
 
-    # Disable the current user
-    try {
-        Disable-LocalUser -Name $CurrentUsername
-        Write-Host "User $CurrentUsername has been disabled."
+    if (Get-LocalUser -Name $Name -ErrorAction SilentlyContinue) {
+        throw "User '$Name' already exists."
     }
-    catch {
-        Write-Host "Failed to disable user. Error: $($_.Exception.Message)"
-    }
-}
-
-# Function to delete the default user
-function Delete-DefaultUser {
-    param (
-        [string]$DefaultUsername
-    )
-
-    try {
-        # Delete the default user
-        Remove-LocalUser -Name $DefaultUsername
-        Write-Host "Default user $DefaultUsername deleted successfully."
-    }
-    catch {
-        Write-Host "Failed to delete default user. Error: $($_.Exception.Message)"
-    }
-
-    try {
-        # Remove the default user's home directory
-        Remove-Item -Path "C:\Users\$DefaultUsername" -Recurse -Force
-        Write-Host "Default user's home directory removed successfully."
-    }
-    catch {
-        Write-Host "Failed to remove default user's home directory. Error: $($_.Exception.Message)"
+    if ($PSCmdlet.ShouldProcess($Name, 'Create local administrator')) {
+        New-LocalUser -Name $Name -Password $Password -PasswordNeverExpires | Out-Null
+        Add-LocalGroupMember -SID $AdminsSid -Member $Name
+        Write-Host "Created '$Name' and added it to Administrators." -ForegroundColor Green
     }
 }
 
-# Function to validate password strength
-function Validate-Password {
-    param (
-        [string]$Password
-    )
+function Remove-LocalAccountAndProfile {
+    [CmdletBinding(SupportsShouldProcess, ConfirmImpact = 'High')]
+    param ([Parameter(Mandatory)][string]$Name)
 
-    if ($Password.Length -lt 8) {
-        Write-Host "Password is too short. Must be at least 8 characters."
-        return $false
-    }
-    if (-not ($Password -match '[A-Z')) {
-        Write-Host "Password must contain at least one uppercase letter."
-        return $false
-    }
-    if (-not ($Password -match '[a-z]')) {
-        Write-Host "Password must contain at least one lowercase letter."
-        return $false
-    }
-    if (-not ($Password -match '[0-9]')) {
-        Write-Host "Password must contain at least one number."
-        return $false
-    }
-    if (-not ($Password -match '[^a-zA-Z0-9]')) {
-        Write-Host "Password must contain at least one special character."
-        return $false
+    $user = Get-LocalUser -Name $Name -ErrorAction SilentlyContinue
+    if (-not $user) {
+        Write-Host "Account '$Name' doesn't exist, nothing to remove."
+        return
     }
 
-    return $true
+    $userProfile = Get-CimInstance -ClassName Win32_UserProfile |
+        Where-Object { $_.SID -eq $user.SID.Value }
+    if ($userProfile -and $userProfile.Loaded) {
+        Write-Warning "'$Name' is signed in right now. Sign it out (or reboot) and run this again to remove it."
+        return
+    }
+
+    if ($PSCmdlet.ShouldProcess($Name, 'Delete account and its profile folder')) {
+        if ($userProfile) {
+            # Removes C:\Users\<name> and the ProfileList registry entry together
+            $userProfile | Remove-CimInstance
+            Write-Host "Removed profile $($userProfile.LocalPath)."
+        }
+        Remove-LocalUser -Name $Name
+        Write-Host "Deleted account '$Name'." -ForegroundColor Green
+    }
 }
 
-# Main script
-Write-Host "Create a new user and password:"
-$Username = Read-Host "Username"
-$Password = Read-Host "Password" -AsSecureString
+# --- Main -------------------------------------------------------------------
 
-# Convert secure string to plain text for validation
-$PasswordPlain = [Runtime.InteropServices.Marshal]::PtrToStringAuto([Runtime.InteropServices.Marshal]::SecureStringToBSTR($Password))
+$currentUser = ([Security.Principal.WindowsIdentity]::GetCurrent().Name -split '\\')[-1]
+if ($Force) { $ConfirmPreference = 'None' }
 
-# Validate the password
-if (-not (Validate-Password -Password $PasswordPlain)) {
-    Write-Host "Invalid password. Exiting script."
-    exit
+try {
+    if (-not $Username) { $Username = Read-Host 'New username' }
+    if ($Username -notmatch '^[A-Za-z0-9._-]{1,20}$') {
+        throw 'Username must be 1-20 characters: letters, digits, . _ or -'
+    }
+    $password = Read-NewPassword
+
+    New-LocalAdmin -Name $Username -Password $password
+    $password = $null
+
+    # Safety net: never take away the current/default accounts unless the new admin really exists.
+    if (-not $WhatIfPreference -and -not (Test-IsLocalAdmin -Name $Username)) {
+        throw "Couldn't confirm '$Username' is in Administrators; leaving other accounts untouched."
+    }
+
+    if ($DisableCurrentUser) {
+        if ($currentUser -eq $Username) {
+            Write-Warning 'You are running as the new account; not disabling it.'
+        }
+        elseif (-not (Get-LocalUser -Name $currentUser -ErrorAction SilentlyContinue)) {
+            Write-Warning "'$currentUser' isn't a local account (domain/Microsoft account?); skipping."
+        }
+        elseif ($PSCmdlet.ShouldProcess($currentUser, 'Disable the account running this script')) {
+            Disable-LocalUser -Name $currentUser
+            Write-Host "Disabled '$currentUser'. It stays signed in until you sign out." -ForegroundColor Yellow
+        }
+    }
+
+    if ($DefaultUsername) {
+        if ($DefaultUsername -in @($Username, $currentUser)) {
+            Write-Warning "Not removing '$DefaultUsername': it's the new account or the one running this script."
+        }
+        else {
+            Remove-LocalAccountAndProfile -Name $DefaultUsername
+        }
+    }
+}
+catch {
+    Write-Error $_.Exception.Message -ErrorAction Continue
+    exit 1
 }
 
-# Create the new user
-if (-not (Create-User -Username $Username -Password $Password)) {
-    Write-Host "User creation failed. Exiting script."
-    exit
-}
-
-# Get the current username
-$CurrentUsername = [System.Security.Principal.WindowsIdentity]::GetCurrent().Name.Split("\")[1]
-
-# Disable the current user
-Disable-CurrentUser -CurrentUsername $CurrentUsername
-
-# Specify the default username to delete
-$DefaultUsername = "user" # Change this to your default username
-Delete-DefaultUser -DefaultUsername $DefaultUsername
-
-# Restart the system
-$confirm = Read-Host "Are you sure you want to restart the system? (y/n)"
-if ($confirm -eq "y") {
+Write-Host "Done. Sign in as '$Username' from now on."
+if (-not $NoRestart -and $PSCmdlet.ShouldProcess($env:COMPUTERNAME, 'Restart the computer')) {
     Restart-Computer -Force
 }
-else {
-    Write-Host "Restart canceled."
-}
-
-
-
-
-
-
-
-
-
-
