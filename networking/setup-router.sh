@@ -154,7 +154,10 @@ prefix_to_mask() {
 # in_subnet IP NET PREFIX
 in_subnet() {
   local mask=$((0xFFFFFFFF << (32 - $3) & 0xFFFFFFFF))
-  (((($(ip_to_int "$1") & mask)) == (($(ip_to_int "$2") & mask))))
+  local a b
+  a=$(ip_to_int "$1")
+  b=$(ip_to_int "$2")
+  (((a & mask) == (b & mask)))
 }
 
 gather_settings() {
@@ -181,7 +184,9 @@ gather_settings() {
   [[ "$LAN_NET" =~ ^([0-9.]+)/([0-9]{1,2})$ ]] || die "LAN subnet must look like 192.168.1.0/24."
   NET_ADDR="${BASH_REMATCH[1]}"
   PREFIX="${BASH_REMATCH[2]}"
-  valid_ipv4 "$NET_ADDR" && ((PREFIX >= 8 && PREFIX <= 30)) || die "Bad LAN subnet: $LAN_NET"
+  if ! valid_ipv4 "$NET_ADDR" || ((PREFIX < 8 || PREFIX > 30)); then
+    die "Bad LAN subnet: $LAN_NET"
+  fi
   NETMASK="$(prefix_to_mask "$PREFIX")"
   for i in LAN_IP DHCP_START DHCP_END; do
     valid_ipv4 "${!i}" || die "$i is not a valid IPv4 address: ${!i}"
