@@ -18,7 +18,8 @@ create_user() {
   fi
 
   # Hash the password using mkpasswd
-  local HASHED_PASSWORD=$(mkpasswd -m sha-512 "$PASSWORD")
+  local HASHED_PASSWORD
+  HASHED_PASSWORD=$(mkpasswd -m sha-512 "$PASSWORD")
 
   # Set the password
   if ! echo "$USERNAME:$HASHED_PASSWORD" | sudo chpasswd -e; then

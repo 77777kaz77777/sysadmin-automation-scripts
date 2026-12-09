@@ -162,9 +162,9 @@ in_subnet() {
 
 gather_settings() {
   local def_wan def_lan
-  def_wan="$(ip -o route show default 2>/dev/null | awk '{print $5; exit}')"
+  def_wan="$(ip -o route show default 2>/dev/null | awk '{print $5; exit}' || true)"
   def_lan="$(ip -o link show | awk -F': ' '{print $2}' | sed 's/@.*//' |
-    grep -vxE "lo|${def_wan:-none}" | grep -vE '^(docker|veth|br-|virbr|tailscale|wg)' | head -n1)"
+    grep -vxE "lo|${def_wan:-none}" | grep -vE '^(docker|veth|br-|virbr|tailscale|wg)' | head -n1 || true)"
 
   prompt WAN_IF "WAN (internet) interface" "${def_wan:-eth0}"
   prompt LAN_IF "LAN (private) interface" "${def_lan:-eth1}"

@@ -1,8 +1,10 @@
 name: Lint Checks
 
 # Finds bugs rather than formatting.
-# ShellCheck errors fail the run; Ansible and PowerShell findings are reported
-# in the Security tab (Code scanning) without failing it.
+# Fails the run on: ShellCheck warnings, shell/Python/PowerShell/Ansible syntax
+# errors, Ruff errors, script smoke tests and workflow (actionlint) errors.
+# Style findings from ansible-lint and PSScriptAnalyzer go to the Security tab
+# (Code scanning) without failing the run.
 
 on:
   push:
@@ -20,25 +22,68 @@ permissions:
 
 jobs:
   shellcheck:
-    name: ShellCheck
+    name: ShellCheck + smoke tests
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
 
-      - name: Install ShellCheck
-        run: sudo apt-get update -qq && sudo apt-get install -y -qq shellcheck
+      - name: Make sure ShellCheck is available
+        run: command -v shellcheck || { sudo apt-get update -qq && sudo apt-get install -y -qq shellcheck; }
 
-      - name: Report all warnings as annotations (does not fail)
+      - name: Syntax check (bash -n)
+        run: |
+          status=0
+          while IFS= read -r -d '' f; do
+            bash -n "$f" || { echo "::error file=$f::bash -n failed"; status=1; }
+          done < <(find . -type f -name "*.sh" -not -path "./.git/*" -print0)
+          exit "$status"
+
+      - name: Report info/style findings as annotations (does not fail)
         run: |
           find . -type f -name "*.sh" -not -path "./.git/*" -exec shellcheck --format=gcc {} + \
-            | sed -E 's/^([^:]+):([0-9]+):([0-9]+): [a-z]+: (.*)$/::warning file=\1,line=\2,col=\3::\4/' || true
+            | sed -E 's/^([^:]+):([0-9]+):([0-9]+): [a-z]+: (.*)$/::notice file=\1,line=\2,col=\3::\4/' || true
 
-      - name: Fail on errors
-        run: find . -type f -name "*.sh" -not -path "./.git/*" -exec shellcheck --severity=error {} +
+      - name: Fail on warnings and errors
+        run: find . -type f -name "*.sh" -not -path "./.git/*" -exec shellcheck --severity=warning {} +
 
-  ansible-lint:
-    name: ansible-lint
+      - name: Smoke test - --help works
+        run: |
+          for f in networking/setup-router.sh provisioning/initial_user_onboarding.sh; do
+            echo "::group::$f --help"
+            bash "$f" --help
+            echo "::endgroup::"
+          done
+
+      - name: Smoke test - router dry run
+        # Uses the runner's eth0 and lo as stand-ins; --dry-run changes nothing.
+        env:
+          WAN_IF: lo
+          LAN_IF: eth0
+        run: bash networking/setup-router.sh --dry-run --yes
+
+  python:
+    name: Python (Ruff + compile)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Set up Python
+        uses: actions/setup-python@v7
+        with:
+          python-version: "3.x"
+
+      - name: Compile all Python files
+        run: python -m compileall -q .
+
+      - name: Ruff
+        run: |
+          pip install -q ruff
+          ruff check --output-format=github .
+
+  ansible:
+    name: Ansible (syntax + ansible-lint)
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -52,10 +97,22 @@ jobs:
         with:
           python-version: "3.x"
 
-      - name: Run ansible-lint
+      - name: Install Ansible tools
+        run: pip install -q ansible-core ansible-lint
+
+      - name: Playbook syntax check (fails on errors)
+        env:
+          ANSIBLE_LOCALHOST_WARNING: "false"
+          ANSIBLE_INVENTORY_UNPARSED_WARNING: "false"
         run: |
-          pip install ansible-lint
-          ansible-lint --sarif-file ansible-lint.sarif proxmox/ || true
+          for p in proxmox/*.yml; do
+            echo "::group::$p"
+            ansible-playbook --syntax-check "$p"
+            echo "::endgroup::"
+          done
+
+      - name: Run ansible-lint (report only)
+        run: ansible-lint --sarif-file ansible-lint.sarif proxmox/ || true
 
       - name: Upload results to Code scanning
         if: always() && hashFiles('ansible-lint.sarif') != ''
@@ -64,8 +121,8 @@ jobs:
           sarif_file: ansible-lint.sarif
           category: ansible-lint
 
-  psscriptanalyzer:
-    name: PSScriptAnalyzer
+  powershell:
+    name: PowerShell (parse + PSScriptAnalyzer)
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -73,6 +130,21 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
+
+      - name: Parse check (fails on syntax errors)
+        shell: pwsh
+        run: |
+          $failed = $false
+          Get-ChildItem -Recurse -Include *.ps1, *.psm1 | ForEach-Object {
+              $errors = $null
+              [System.Management.Automation.Language.Parser]::ParseFile($_.FullName, [ref]$null, [ref]$errors) | Out-Null
+              foreach ($e in $errors) {
+                  $rel = Resolve-Path -Relative $_.FullName
+                  Write-Output "::error file=$rel,line=$($e.Extent.StartLineNumber)::$($e.Message)"
+                  $failed = $true
+              }
+          }
+          if ($failed) { exit 1 }
 
       - name: Run PSScriptAnalyzer
         uses: microsoft/psscriptanalyzer-action@v1.1
@@ -87,3 +159,15 @@ jobs:
         with:
           sarif_file: psscriptanalyzer.sarif
           category: psscriptanalyzer
+
+  actionlint:
+    name: Workflows (actionlint)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Run actionlint
+        run: |
+          bash <(curl -fsSL https://raw.githubusercontent.com/rhysd/actionlint/main/scripts/download-actionlint.bash)
+          ./actionlint -color
