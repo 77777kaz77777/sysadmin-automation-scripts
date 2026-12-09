@@ -53,7 +53,9 @@ with open(csv_file, newline="") as csvfile:
                     f"{ssh_user}@{host}",
                     f"pveum acl delete /vms/{vmid} -user '{pve_user}' --roles {role}",
                 ]
-                result = subprocess.run(cmd, capture_output=True, text=True, check=False)
+                result = subprocess.run(
+                    cmd, capture_output=True, text=True, check=False
+                )
                 if result.returncode == 0:
                     print("     ✔ Success")
                 else:
