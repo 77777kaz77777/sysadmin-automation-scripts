@@ -14,7 +14,7 @@ Scripts and Ansible playbooks for user provisioning, network setup, and managing
 | [`provisioning/`](provisioning/) | Create Linux users interactively or in bulk from a CSV, first-boot onboarding, and a Windows local admin account script                                       |
 | [`networking/`](networking/)     | Turn a Linux machine into a NAT router with DHCP and DNS                                                                                                      |
 
-Every push is formatted automatically and checked with ShellCheck, ansible-lint, PSScriptAnalyzer, and Gitleaks.
+Every push is formatted automatically (and the tables below regenerated), then checked with ShellCheck, Ruff, Ansible syntax checks and ansible-lint, PSScriptAnalyzer, actionlint, and Gitleaks. The router and onboarding scripts also get `--help` and dry-run smoke tests.
 
 > **Read a script before running it.** Most of these need root or administrator rights and change users, networks, or VMs.
 

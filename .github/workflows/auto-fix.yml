@@ -1,7 +1,9 @@
 name: Auto-Fix Formatting
 
-# One workflow formats everything and makes a single commit.
-# (Replaces the old "Lint and Fix" and "Linter Bot" workflows, which overlapped.)
+# One workflow regenerates the README tables, formats everything and makes a
+# single commit. (Replaces the old "Lint and Fix", "Linter Bot" and
+# "Auto Update README Tables" workflows, which overlapped and undid each
+# other's README changes.)
 
 on:
   push:
@@ -33,6 +35,11 @@ jobs:
         with:
           python-version: "3.x"
 
+      - name: Update README file tables
+        # Runs before Prettier so the tables come out in Prettier's style and
+        # the two never fight over README.md.
+        run: python3 .github/scripts/update_readme_tree.py
+
       - name: Format Python (Ruff)
         run: |
           pip install ruff
@@ -50,7 +57,7 @@ jobs:
           node-version: "22"
 
       - name: Format JSON, YAML and Markdown (Prettier)
-        run: npx --yes prettier --write "**/*.{json,md,yaml,yml}"
+        run: npx --yes prettier@3 --write "**/*.{json,md,yaml,yml}"
 
       - name: Format PowerShell scripts (PSScriptAnalyzer)
         shell: pwsh
@@ -69,7 +76,10 @@ jobs:
         if: (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
         uses: stefanzweifel/git-auto-commit-action@v7
         with:
-          commit_message: "chore: apply automated formatting fixes [skip ci]"
+          # No "[skip ci]": pushes made with GITHUB_TOKEN never start workflows
+          # anyway, and the tag was being copied into squash-merge messages,
+          # which silently skipped every check on main.
+          commit_message: "chore: apply automated formatting fixes"
           skip_fetch: true
           skip_push: true
 
