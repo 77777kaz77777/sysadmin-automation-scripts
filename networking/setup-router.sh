@@ -367,7 +367,8 @@ setup_dnsmasq() {
 interface=$LAN_IF
 except-interface=lo
 listen-address=$LAN_IP
-bind-interfaces
+# At boot the LAN address may appear after dnsmasq starts; bind-dynamic waits for it
+bind-dynamic
 
 # Upstream DNS (ignore /etc/resolv.conf)
 no-resolv
