@@ -56,11 +56,15 @@ jobs:
           done
 
       - name: Smoke test - router dry run
-        # Uses the runner's eth0 and lo as stand-ins; --dry-run changes nothing.
+        # Uses the runner's own network card and lo as stand-ins; --dry-run changes
+        # nothing. The card's name differs between runner images, so look it up.
         env:
           WAN_IF: lo
-          LAN_IF: eth0
-        run: bash networking/setup-router.sh --dry-run --yes
+        run: |
+          LAN_IF=$(ip -o route show default | awk '{for (i = 1; i < NF; i++) if ($i == "dev") {print $(i + 1); exit}}')
+          export LAN_IF
+          echo "LAN stand-in: $LAN_IF"
+          bash networking/setup-router.sh --dry-run --yes
 
   python:
     name: Python (Ruff + compile)
