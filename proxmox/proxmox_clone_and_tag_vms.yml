@@ -38,49 +38,74 @@
       ansible.builtin.set_fact:
         valid_clones: >-
           {{ vm_config_check.results
-             | selectattr('rc','equalto',0)
+             | selectattr('rc', 'equalto', 0)
              | map(attribute='item')
              | list }}
 
     - name: Warn about any missing source VM/templates
       ansible.builtin.debug:
         msg: "Skipping source_vmid {{ item.item.source_vmid }}: not found on node"
-      loop: "{{ vm_config_check.results | selectattr('rc','ne',0) }}"
+      loop: "{{ vm_config_check.results | selectattr('rc', 'ne', 0) }}"
       loop_control:
         label: "{{ item.item.source_vmid }}"
 
-    - name: Clone each valid VM/template
+    - name: Look up each new VMID on this node
+      ansible.builtin.command: qm config {{ item.new_vmid }}
+      loop: "{{ valid_clones }}"
+      loop_control:
+        label: "{{ item.new_vmid }}"
+      register: existing
+      changed_when: false
+      # "does not exist" means the VMID is free; anything else is a real error
+      failed_when: existing.rc != 0 and 'does not exist' not in existing.stderr | default('')
+
+    - name: Stop if a VMID already belongs to a different VM
+      ansible.builtin.assert:
+        that: "item.rc != 0 or ('name: ' ~ item.item.name) in item.stdout_lines"
+        fail_msg: "VMID {{ item.item.new_vmid }} is in use by another VM, not {{ item.item.name }}. Nothing was cloned."
+        quiet: true
+      loop: "{{ existing.results }}"
+      loop_control:
+        label: "{{ item.item.new_vmid }}"
+
+    - name: Clone each VM/template that doesn't exist yet
       ansible.builtin.command: >
-        qm clone {{ item.source_vmid }} {{ item.new_vmid }}
-        --name {{ item.name }}
+        qm clone {{ item.item.source_vmid }} {{ item.item.new_vmid }}
+        --name {{ item.item.name }}
         --storage {{ storage }}
         --full 1
-      loop: "{{ valid_clones }}"
+      loop: "{{ existing.results }}"
       loop_control:
-        label: "{{ item.source_vmid }}"
-      register: clone_results
+        label: "{{ item.item.new_vmid }}"
+      when: item.rc != 0
+      changed_when: true
 
-    - name: Tag each cloned VM
-      ansible.builtin.command: >
-        qm set {{ item.new_vmid }}
-        --tags {{ item.tags }}
-      loop: "{{ valid_clones }}"
-      loop_control:
-        label: "{{ item.new_vmid }}"
-      register: tag_results
-
-    - name: Start each cloned VM
-      ansible.builtin.command:
-        cmd: qm start {{ item.new_vmid }}
+    - name: Tag each VM
+      ansible.builtin.command: qm set {{ item.new_vmid }} --tags {{ item.tags }}
       loop: "{{ valid_clones }}"
       loop_control:
         label: "{{ item.new_vmid }}"
-      register: start_results
+      changed_when: true
 
-    - name: Summary of actions
+    - name: Check which VMs are already running
+      ansible.builtin.command: qm status {{ item.new_vmid }}
+      loop: "{{ valid_clones }}"
+      loop_control:
+        label: "{{ item.new_vmid }}"
+      register: power_state
+      changed_when: false
+
+    - name: Start each VM that isn't running
+      ansible.builtin.command: qm start {{ item.item.new_vmid }}
+      loop: "{{ power_state.results }}"
+      loop_control:
+        label: "{{ item.item.new_vmid }}"
+      when: "'running' not in item.stdout"
+      changed_when: true
+
+    - name: Show what was done
       ansible.builtin.debug:
         msg:
-          - "Cloned VMIDs: {{ valid_clones | map(attribute='new_vmid') | list }}"
-          - "Clone output snippets: {{ clone_results.results | map(attribute='stdout_lines') | list }}"
-          - "Tag output snippets:  {{ tag_results.results  | map(attribute='stdout_lines') | list }}"
-          - "Start output snippets: {{ start_results.results | map(attribute='stdout_lines') | list }}"
+          - "Cloned: {{ existing.results | rejectattr('rc', 'equalto', 0) | map(attribute='item.new_vmid') | list }}"
+          - "Already existed: {{ existing.results | selectattr('rc', 'equalto', 0) | map(attribute='item.new_vmid') | list }}"
+          - "Started: {{ power_state.results | rejectattr('stdout', 'search', 'running') | map(attribute='item.new_vmid') | list }}"
