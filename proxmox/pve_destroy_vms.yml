@@ -14,26 +14,41 @@
       - 312
 
   tasks:
-    - name: Stop each VM (ignore if already stopped)
-      ansible.builtin.command:
-        cmd: qm stop {{ item }} --skiplock
+    - name: Look up each VM on this node
+      ansible.builtin.command: qm status {{ item }}
       loop: "{{ vms_to_delete }}"
-      register: stop_results
+      register: vm_status
+      changed_when: false
+      # "does not exist" means it's already gone; anything else is a real error
+      failed_when: vm_status.rc != 0 and 'does not exist' not in vm_status.stderr | default('')
+
+    - name: Stop each running VM
+      ansible.builtin.command: qm stop {{ item.item }} --skiplock
+      loop: "{{ vm_status.results }}"
+      loop_control:
+        label: "{{ item.item }}"
+      when: "'running' in item.stdout"
+      changed_when: true
+      # A VM that didn't stop can't be destroyed, so it is reported as failed below
       failed_when: false
 
     - name: Destroy each VM (removes config & disks)
-      ansible.builtin.command:
-        cmd: qm destroy {{ item }} --purge
-      loop: "{{ vms_to_delete }}"
+      ansible.builtin.command: qm destroy {{ item }} --purge
+      loop: "{{ vm_status.results | selectattr('rc', 'equalto', 0) | map(attribute='item') | list }}"
       register: destroy_results
+      changed_when: destroy_results.rc == 0
+      # Carry on with the other VMs; failures are reported in the last task
       failed_when: false
 
-    - name: Show summary of what was stopped & destroyed
+    - name: Show which VMs were destroyed
       ansible.builtin.debug:
         msg:
-          - "Stopped VMIDs: {{ stop_results.results
-            | map(attribute='item')
-            | list }}"
-          - "Destroyed VMIDs: {{ destroy_results.results
-            | map(attribute='item')
-            | list }}"
+          - "Destroyed: {{ destroy_results.results | selectattr('rc', 'equalto', 0) | map(attribute='item') | list }}"
+          - "Not found on this node: {{ vm_status.results | rejectattr('rc', 'equalto', 0) | map(attribute='item') | list }}"
+
+    - name: Fail if any VM could not be destroyed
+      ansible.builtin.fail:
+        msg: "VM {{ item.item }} was NOT destroyed: {{ item.stderr | default(item.msg, true) }}"
+      loop: "{{ destroy_results.results | rejectattr('rc', 'equalto', 0) | list }}"
+      loop_control:
+        label: "{{ item.item }}"
