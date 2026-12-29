@@ -1,0 +1,140 @@
+name: Windows Script Test
+
+# Runs provisioning/New-WindowsAdminUser.ps1 for real on a throwaway Windows runner,
+# in Windows PowerShell 5.1 (the version that ships with Windows).
+# Not covered: really disabling the signed-in account and restarting (preview only),
+# because either would break the runner.
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "provisioning/New-WindowsAdminUser.ps1"
+      - ".github/workflows/windows-script-test.yml"
+  pull_request:
+    branches: [main]
+    paths:
+      - "provisioning/New-WindowsAdminUser.ps1"
+      - ".github/workflows/windows-script-test.yml"
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  new-admin-user:
+    name: New-WindowsAdminUser.ps1
+    runs-on: windows-latest
+    timeout-minutes: 10
+    defaults:
+      run:
+        shell: powershell
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Write test helpers
+        # The script asks for the password at a prompt. A function named Read-Host takes
+        # priority over the built-in command, so it can answer with a random password.
+        run: |
+          @'
+          $script = Join-Path $env:GITHUB_WORKSPACE 'provisioning\New-WindowsAdminUser.ps1'
+          $strong = 'Aa1!' + [guid]::NewGuid().ToString('N')
+          $answers = New-Object System.Collections.Queue
+
+          function Read-Host {
+              param ([string]$Prompt, [switch]$AsSecureString)
+              if ($answers.Count -eq 0) { throw "Unexpected prompt: $Prompt" }
+              $answer = $answers.Dequeue()
+              if ($AsSecureString) { return ConvertTo-SecureString $answer -AsPlainText -Force }
+              return $answer
+          }
+
+          function Assert-True {
+              param ([bool]$Condition, [string]$Message)
+              if (-not $Condition) { throw "FAILED: $Message" }
+              Write-Host "ok: $Message"
+          }
+
+          function Test-User {
+              param ([string]$Name)
+              return [bool](Get-LocalUser -Name $Name -ErrorAction SilentlyContinue)
+          }
+
+          # Runs the script with the given prompt answers and returns its exit code.
+          function Invoke-Script {
+              param ([string[]]$Prompts, [hashtable]$Arguments)
+              $answers.Clear()
+              foreach ($p in $Prompts) { $answers.Enqueue($p) }
+              $global:LASTEXITCODE = 0
+              & $script @Arguments | Out-Host
+              $code = $global:LASTEXITCODE
+              $global:LASTEXITCODE = 0
+              Assert-True ($answers.Count -eq 0) 'every prepared prompt was used'
+              return $code
+          }
+          '@ | Set-Content -Path "$env:RUNNER_TEMP\helpers.ps1"
+
+      - name: Create a temporary account with a profile
+        run: |
+          . "$env:RUNNER_TEMP\helpers.ps1"
+          $password = ConvertTo-SecureString $strong -AsPlainText -Force
+          $user = New-LocalUser -Name ci-temp -Password $password
+
+          # Creates the folder and registry entry that a first sign-in would create.
+          Add-Type -Namespace Win32 -Name UserEnv -MemberDefinition @'
+          [DllImport("userenv.dll", CharSet = CharSet.Unicode)]
+          public static extern int CreateProfile(string sid, string name, System.Text.StringBuilder path, uint length);
+          '@
+          $path = New-Object System.Text.StringBuilder 260
+          $result = [Win32.UserEnv]::CreateProfile($user.SID.Value, 'ci-temp', $path, 260)
+          Assert-True ($result -eq 0) "profile created at $path"
+          Assert-True (Test-Path $path.ToString()) 'profile folder exists'
+          "TEMP_PROFILE=$path" | Out-File $env:GITHUB_ENV -Append -Encoding utf8
+          "TEMP_SID=$($user.SID.Value)" | Out-File $env:GITHUB_ENV -Append -Encoding utf8
+
+      - name: -WhatIf changes nothing
+        run: |
+          . "$env:RUNNER_TEMP\helpers.ps1"
+          $code = Invoke-Script -Prompts $strong, $strong -Arguments @{
+              Username = 'ci-admin'; DefaultUsername = 'ci-temp'; DisableCurrentUser = $true; WhatIf = $true
+          }
+          Assert-True ($code -eq 0) 'exit code is 0'
+          Assert-True (-not (Test-User ci-admin)) 'new account was not created'
+          Assert-True (Test-User ci-temp) 'temporary account is still there'
+          Assert-True (Test-Path $env:TEMP_PROFILE) 'temporary profile is still there'
+          Assert-True (Get-LocalUser -Name $env:USERNAME).Enabled 'current account is still enabled'
+
+      - name: Invalid username is refused
+        run: |
+          . "$env:RUNNER_TEMP\helpers.ps1"
+          $code = Invoke-Script -Prompts @() -Arguments @{ Username = 'bad name!'; NoRestart = $true; Force = $true }
+          Assert-True ($code -eq 1) 'exit code is 1'
+
+      - name: Real run
+        # Also answers with a weak password and a mismatch first: both must be asked again.
+        run: |
+          . "$env:RUNNER_TEMP\helpers.ps1"
+          $code = Invoke-Script -Prompts 'weak', $strong, "$strong-typo", $strong, $strong -Arguments @{
+              Username = 'ci-admin'; DefaultUsername = 'ci-temp'; NoRestart = $true; Force = $true
+          }
+          Assert-True ($code -eq 0) 'exit code is 0'
+          Assert-True (Test-User ci-admin) 'new account exists'
+          $sid = (Get-LocalUser -Name ci-admin).SID.Value
+          $admins = (Get-LocalGroupMember -SID 'S-1-5-32-544').SID.Value
+          Assert-True ($admins -contains $sid) 'new account is an administrator'
+          Assert-True (-not (Test-User ci-temp)) 'temporary account is gone'
+          Assert-True (-not (Test-Path $env:TEMP_PROFILE)) 'temporary profile folder is gone'
+          $key = "HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList\$env:TEMP_SID"
+          Assert-True (-not (Test-Path $key)) 'temporary profile registry entry is gone'
+
+      - name: Existing account is refused
+        run: |
+          . "$env:RUNNER_TEMP\helpers.ps1"
+          $code = Invoke-Script -Prompts $strong, $strong -Arguments @{ Username = 'ci-admin'; NoRestart = $true; Force = $true }
+          Assert-True ($code -eq 1) 'exit code is 1'
+          Assert-True (Test-User ci-admin) 'existing account is untouched'
