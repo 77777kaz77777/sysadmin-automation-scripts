@@ -101,15 +101,15 @@ handle_error() {
 
 if [[ $# -gt 0 ]]; then
   case "$1" in
-    -h | --help)
-      usage
-      exit 0
-      ;;
-    *)
-      echo "Error: Unknown option: $1" >&2
-      usage >&2
-      exit 1
-      ;;
+  -h | --help)
+    usage
+    exit 0
+    ;;
+  *)
+    echo "Error: Unknown option: $1" >&2
+    usage >&2
+    exit 1
+    ;;
   esac
 fi
 

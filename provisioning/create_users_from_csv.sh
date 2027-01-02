@@ -99,32 +99,32 @@ CSV_FILE=""
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
-    --admin | --sudo)
-      GRANT_ADMIN=true
-      shift
-      ;;
-    -h | --help)
-      usage
-      exit 0
-      ;;
-    --)
-      shift
-      break
-      ;;
-    -*)
-      echo "Error: Unknown option: $1" >&2
+  --admin | --sudo)
+    GRANT_ADMIN=true
+    shift
+    ;;
+  -h | --help)
+    usage
+    exit 0
+    ;;
+  --)
+    shift
+    break
+    ;;
+  -*)
+    echo "Error: Unknown option: $1" >&2
+    usage >&2
+    exit 1
+    ;;
+  *)
+    if [[ -n "$CSV_FILE" ]]; then
+      echo "Error: Too many arguments." >&2
       usage >&2
       exit 1
-      ;;
-    *)
-      if [[ -n "$CSV_FILE" ]]; then
-        echo "Error: Too many arguments." >&2
-        usage >&2
-        exit 1
-      fi
-      CSV_FILE=$1
-      shift
-      ;;
+    fi
+    CSV_FILE=$1
+    shift
+    ;;
   esac
 done
 
